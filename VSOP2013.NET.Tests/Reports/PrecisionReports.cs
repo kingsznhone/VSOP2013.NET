@@ -2,9 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System.Globalization;
-using System.IO.Compression;
 using System.Text;
-using MemoryPack;
 
 namespace VSOP2013.Tests.Reports;
 
@@ -21,8 +19,6 @@ public class PrecisionReports
     private const double SpanDays = 365250d;
     private const double NearDays = 36525d;
     private const double RadToArcsec = 180d * 3600d / Math.PI;
-
-    private static readonly double[] _truncationLevels = [0d, 1e-14, 1e-12, 1e-10, 1e-8];
 
     private static Calculator _reference = null!;
     private static VSOPTime[] _times = null!;
@@ -56,81 +52,62 @@ public class PrecisionReports
     }
 
     [TestMethod]
-    public void DoubleTruncatedVsDoubleFull()
+    [DataRow(PrecisionMode.High)]
+    [DataRow(PrecisionMode.Fast)]
+    [DataRow(PrecisionMode.UltraFast)]
+    public void BoundedPrecisionVsDoubleFull(PrecisionMode precision)
     {
-        Calculator truncated = new(SimdMode.Auto, truncation: CalculatorF.DefaultTruncation);
-        WriteReport($"Calculator ({truncated.Mode}, rho={truncated.Truncation:E0}) vs Calculator (Scalar), full series.",
-            truncated.GetVariable, "Report_DoubleTruncated.txt");
+        Calculator calculator = new(SimdMode.Auto, precision);
+        WriteReport($"Calculator ({calculator.Mode}, {precision}, {VSOPData.ToleranceArcsec(precision)}\") vs Calculator (Scalar), full series.",
+            calculator.GetVariable, $"Report_{precision}.txt");
     }
 
     [TestMethod]
-    public void FloatScalarTruncatedVsDouble()
+    public void TermCountsByPrecisionMode()
     {
-        CalculatorF calculator = new(SimdMode.Scalar);
-        WriteFloatReport(calculator, "Report_FloatScalarTruncated.txt");
-    }
-
-    [TestMethod]
-    public void FloatSimdTruncatedVsDouble()
-    {
-        CalculatorF calculator = new(SimdMode.Auto);
-        WriteFloatReport(calculator, "Report_FloatSimdTruncated.txt");
-    }
-
-    [TestMethod]
-    public void FloatSimdFullVsDouble()
-    {
-        CalculatorF calculator = new(SimdMode.Auto, truncation: 0d);
-        WriteFloatReport(calculator, "Report_FloatSimdFull.txt");
-    }
-
-    [TestMethod]
-    public void TermCountsByTruncation()
-    {
-        using FileStream fs = File.OpenRead(Path.Combine(AppContext.BaseDirectory, "VSOP2013.BR"));
-        using BrotliStream bs = new(fs, CompressionMode.Decompress);
-        using MemoryStream ms = new();
-        bs.CopyTo(ms);
-        List<PlanetTable> planets = MemoryPackSerializer.Deserialize<List<PlanetTable>>(ms.ToArray())!;
+        List<PlanetTable> planets = VSOPData.Load();
+        PrecisionMode[] modes = [PrecisionMode.Full, PrecisionMode.High, PrecisionMode.Fast, PrecisionMode.UltraFast];
 
         StringBuilder report = new();
-        report.AppendLine("Terms kept with sqrt(C^2 + S^2) >= rho.");
-        report.Append("Body     Var |");
-        foreach (double rho in _truncationLevels)
-        {
-            report.Append(rho == 0d ? $" {"Full",10}" : string.Create(CultureInfo.InvariantCulture, $" {rho,10:0E0}"));
-        }
-        report.AppendLine();
+        report.AppendLine("Secular terms (bb = 0, always evaluated) and periodic terms kept per bounded PrecisionMode (+-1000 y).");
+        report.AppendLine($"Body     Var | {"Secular",8} | {string.Join(" ", modes.Select(m => $"{m,10}"))}");
 
-        long[] totals = new long[_truncationLevels.Length];
+        long[] totals = new long[modes.Length + 1];
         foreach (PlanetTable planet in planets.OrderBy(p => p.Body))
         {
-            long[] bodyTotals = new long[_truncationLevels.Length];
+            long[] bodyTotals = new long[modes.Length + 1];
             foreach (VariableTable variable in planet.variables.Values.OrderBy(v => v.Variable))
             {
-                Term[] terms = variable.PowerTables.Where(p => p.Terms != null).SelectMany(p => p.Terms).ToArray();
-                report.Append($"{planet.Body,-8} {variable.Variable,-3} |");
-                for (int i = 0; i < _truncationLevels.Length; i++)
+                double[] hi = new double[variable.PowerTables.Length];
+                double[] lo = new double[variable.PowerTables.Length];
+                int secularCount = 0;
+                Term[][] periodic = new Term[variable.PowerTables.Length][];
+                for (int it = 0; it < variable.PowerTables.Length; it++)
                 {
-                    double rho2 = _truncationLevels[i] * _truncationLevels[i];
-                    int count = terms.Count(t => t.cc * t.cc + t.ss * t.ss >= rho2);
-                    bodyTotals[i] += count;
-                    totals[i] += count;
-                    report.Append($" {count,10}");
+                    periodic[it] = VSOPData.SplitSecular(variable.PowerTables[it]?.Terms ?? [], it, hi, lo, out int sec);
+                    secularCount += sec;
                 }
-                report.AppendLine();
+
+                long[] counts = new long[modes.Length + 1];
+                counts[0] = secularCount;
+                for (int m = 0; m < modes.Length; m++)
+                {
+                    double budget = VSOPData.Budget(planet.Body, variable.Variable, VSOPData.ToleranceArcsec(modes[m]));
+                    counts[m + 1] = VSOPData.TruncateBounded(periodic, budget).Sum(p => (long)p.Length);
+                }
+
+                for (int i = 0; i < counts.Length; i++)
+                {
+                    bodyTotals[i] += counts[i];
+                    totals[i] += counts[i];
+                }
+                report.AppendLine($"{planet.Body,-8} {variable.Variable,-3} | {counts[0],8} | {string.Join(" ", counts.Skip(1).Select(c => $"{c,10}"))}");
             }
-            AppendCounts(report, $"{planet.Body,-8} SUM |", bodyTotals);
+            report.AppendLine($"{planet.Body,-8} SUM | {bodyTotals[0],8} | {string.Join(" ", bodyTotals.Skip(1).Select(c => $"{c,10}"))}");
         }
-        AppendCounts(report, "TOTAL        |", totals);
+        report.AppendLine($"TOTAL        | {totals[0],8} | {string.Join(" ", totals.Skip(1).Select(c => $"{c,10}"))}");
 
         Write(report, "Report_TermCounts.txt");
-    }
-
-    private void WriteFloatReport(CalculatorF calculator, string fileName)
-    {
-        WriteReport($"CalculatorF ({calculator.Mode}, rho={calculator.Truncation:E0}) vs Calculator (Scalar), full series.",
-            (body, variable, time) => calculator.GetVariable(body, variable, time), fileName);
     }
 
     private void WriteReport(string title, Func<VSOPBody, VSOPVariable, VSOPTime, double> evaluate, string fileName)
@@ -176,19 +153,9 @@ public class PrecisionReports
         report.AppendLine("Body     Var | Max abs    Mean abs   RMS        P50        P99        | Near max   | L max\"     L near max\"");
         foreach (string line in lines)
         {
-            report.AppendLine(line);
+            report.AppendLine(line.TrimEnd());
         }
         Write(report, fileName);
-    }
-
-    private static void AppendCounts(StringBuilder report, string label, long[] counts)
-    {
-        report.Append(label);
-        foreach (long c in counts)
-        {
-            report.Append($" {c,10}");
-        }
-        report.AppendLine();
     }
 
     private void Write(StringBuilder report, string fileName)

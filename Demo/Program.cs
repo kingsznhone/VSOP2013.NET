@@ -28,11 +28,7 @@ namespace Demo
             Console.WriteLine();
             Console.WriteLine("Start Substitution...");
 
-            VSOPResult ell;
-            VSOPResult xyz;
-            VSOPResult lbr;
-
-            ell = _vsop.GetPlanetPosition(VSOPBody.EMB, vTime);
+            VSOPResult ell = _vsop.GetPlanetPosition(VSOPBody.EMB, vTime);
             FormattedPrint(ell, vTime);
 
             Console.WriteLine(JsonSerializer.Serialize(ell, new JsonSerializerOptions

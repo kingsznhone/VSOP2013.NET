@@ -3,7 +3,6 @@
 ## Classes
 
 * [Calculator](calculator-class/)
-* [CalculatorF](calculatorf-class.md)
 * [VSOPResult](vsopresult-class/)
 * [VSOPResult\_ELL](vsopresult-class/vsopresult\_ell-class.md)
 * [VSOPResult\_LBR](vsopresult-class/vsopresult\_lbr-class.md)
@@ -23,6 +22,7 @@
 
 * [CoordinatesReference](enums.md#coordinatesreference)
 * [CoordinatesType](enums.md#coordinatestype)
+* [PrecisionMode](enums.md#precisionmode)
 * [ReferenceFrame](enums.md#referenceframe)
 * [SimdMode](enums.md#simdmode)
 * [VSOPBody](enums.md#fields)

@@ -1,45 +1,23 @@
 # Performance
 
-## Environment
+## Bounded Precision Modes
 
-```
-BenchmarkDotNet v0.15.8, Windows 11 (10.0.26300.9711)
-12th Gen Intel Core i9-12950HX 2.30GHz, 1 CPU, 16 logical and 16 physical cores
-.NET SDK 10.0.402
-.NET 10.0.13 (10.0.13, 10.0.1326.50504), X64 RyuJIT x86-64-v3
-```
+All 492 secular (zero-frequency polynomial) terms are split out and always preserved. Periodic terms are dropped at load time in increasing order of worst-case contribution (`sqrt(S² + C²) * maxMillennia^α`) while the cumulative sum stays within each variable's budget (`tolerance` in radians for `L/K/H/Q/P`, and `tolerance * a0` in au for `A`).
 
-## Benchmark
-
-`GetPlanetPosition(VSOPBody.EMB, time)` for every combination of vector width and precision.
-
-* **Double**: [Calculator](../api-reference/vsop2013-namespace/calculator-class/) with the full series.
-* **Float**: [CalculatorF](../api-reference/vsop2013-namespace/calculatorf-class.md) with the default truncation (1e-8).
-
-Ratio is relative to **Double** in the same SIMD mode.
-
-| Method | Mode      |         Mean |    Error |   StdDev | Ratio | Allocated |
-| ------ | --------- | -----------: | -------: | -------: | ----: | --------: |
-| Double | Scalar    | 1,241.023 μs | 24.73 μs | 21.92 μs |  1.00 |    3167 B |
-| Float  | Scalar    |    12.644 μs |  0.19 μs |  0.18 μs |  0.01 |     112 B |
-| Double | Vector256 |   242.563 μs |  4.81 μs |  4.02 μs | 1.000 |    3140 B |
-| Float  | Vector256 |     2.410 μs |  0.05 μs |  0.04 μs | 0.010 |     112 B |
-
-## Summary
-
-| Comparison                                   | Speed up |
-| -------------------------------------------- | -------: |
-| Double: Vector256 vs Scalar                  |    ~5.1x |
-| Float: Vector256 vs Scalar                   |    ~5.2x |
-| Float vs Double (Scalar)                     |     ~98x |
-| Float vs Double (Vector256)                  |    ~101x |
-| Float Vector256 vs Double Scalar (best case) |    ~515x |
+| PrecisionMode | Tolerance (±1000 y) | Periodic terms kept (all 9 bodies) | Worst error / budget |
+| ------------- | ------------------- | ---------------------------------: | -------------------: |
+| `Full`        | —                   | 2,607,455 (100.00%)                | —                    |
+| `High`        | ≤ 0.01″ (10 mas)    | 496,224 (19.03%)                   | 0.147                |
+| `Fast`        | ≤ 1″                | 40,402 (1.55%)                     | 0.391                |
+| `UltraFast`   | ≤ 10″               | 8,078 (0.31%)                      | 0.541                |
 
 ## Notes
 
-* `Calculator.GetPlanetPosition` evaluates the six variables in parallel, while `CalculatorF.GetPlanetPosition` runs sequentially on the calling thread. The Double figures above already include that parallelism.
-* The Float speed up comes from two sources: single precision arithmetic (twice as many lanes per vector) and the default truncation, which keeps only about 2% of the series. See [CalculatorF](../api-reference/vsop2013-namespace/calculatorf-class.md) for its accuracy.
-* `Calculator` accepts a `truncation` parameter as well. Use it to trade precision for speed while staying in double precision.
-* Results depend on the CPU. `Vector256` requires AVX2. `SimdMode.Auto` selects the widest available width.
+* `Calculator.GetPlanetPosition` automatically evaluates heavy planets in parallel across the six elliptic elements, and switches to sequential evaluation on the calling thread for light truncated tables (< 4,096 periodic terms) to avoid thread-pool overhead.
+* `SimdMode.Auto` selects the widest hardware accelerated SIMD width (`Vector512`, `Vector256`, `Vector128`, or `Scalar`).
+* Run the BenchmarkDotNet suite in [PerfTest.cs](https://github.com/kingsznhone/VSOP2013.NET/blob/main/Demo/PerfTest.cs) (`Demo` project, Release mode) to measure exact timings on your CPU across `{Scalar, Vector256} × {Full, High, Fast, UltraFast}`.
+* Run the precision reports with:
 
-The benchmark source is [PerfTest.cs](https://github.com/kingsznhone/VSOP2013.NET/blob/main/Demo/PerfTest.cs) in the `Demo` project.
+```sh
+dotnet test VSOP2013.NET.Tests -c Release --filter TestCategory=Report
+```

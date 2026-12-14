@@ -66,7 +66,7 @@ namespace VSOP2013.DataConverter
             using (MemoryStream ms = new MemoryStream())
             {
                 brotliStream.CopyTo(ms);
-                VSOP2013DATA = MemoryPackSerializer.Deserialize<List<PlanetTable>>(ms.ToArray());
+                VSOP2013DATA = MemoryPackSerializer.Deserialize<List<PlanetTable>>(ms.ToArray())!;
             }
 
             sw.Stop();

@@ -2,23 +2,22 @@
 
 ## Definition
 
-Full precision VSOP2013 calculator (double precision). It matches the official `VSOP2013.ctl` reference values to 1e-10.
+Double precision VSOP2013 calculator. `PrecisionMode.Full` matches the official `VSOP2013.ctl` reference values to 1e-10; bounded precision modes (`High`, `Fast`, `UltraFast`, or `CreateBounded`) drop periodic terms with a guaranteed per-variable error bound while preserving all secular terms.
 
 Full 6 variable or one of them.
 
 ```csharp
-public partial class Calculator
+public sealed class Calculator
 ```
 
 An instance is read-only after construction and safe to share across threads. Create it once and reuse it; construction loads and decompresses the data file.
 
-For fast, low precision visualization use [CalculatorF](../calculatorf-class.md).
-
-## Constructors <a href="#constructors" id="constructors"></a>
+## Constructors & Factory Methods <a href="#constructors" id="constructors"></a>
 
 ```csharp
 public Calculator();
-public Calculator(SimdMode mode, double truncation = 0d);
+public Calculator(SimdMode mode, PrecisionMode precision = PrecisionMode.Full);
+public static Calculator CreateBounded(double toleranceArcsec, SimdMode mode = SimdMode.Auto, double maxMillennia = 1d);
 ```
 
 **Parameters**
@@ -27,15 +26,19 @@ public Calculator(SimdMode mode, double truncation = 0d);
 
 Vector width used to evaluate the series. `SimdMode.Auto` picks the widest hardware accelerated width.
 
-`truncation` double
+`precision` [PrecisionMode](../enums.md#precisionmode)
 
-Truncation level ρ as defined by VSOP2013. Terms with `sqrt(C² + S²) < ρ` are dropped when the data is loaded (au for A, rad for L, unitless for K/H/Q/P). `0` (default) keeps the full series.
+Bounded precision preset over `|t - J2000| <= 1000` years: `Full` (default), `High` (≤ 0.01″), `Fast` (≤ 1″), or `UltraFast` (≤ 10″).
+
+`toleranceArcsec` / `maxMillennia` double
+
+Used by `CreateBounded` to configure an arbitrary bounded arcsecond tolerance over `|t - J2000| <= maxMillennia * 1000` years. Each periodic term at power α is weighted by `maxMillennia^α` when bounding the dropped sum.
 
 **Exceptions**
 
 `PlatformNotSupportedException`: the requested vector width is not hardware accelerated.
 
-`ArgumentOutOfRangeException`: `truncation` is negative or not finite.
+`ArgumentOutOfRangeException`: `precision` is not a valid preset, `toleranceArcsec` is negative or not finite, or `maxMillennia` is not positive and finite.
 
 ## Properties <a href="#properties" id="properties"></a>
 
@@ -43,9 +46,17 @@ Truncation level ρ as defined by VSOP2013. Terms with `sqrt(C² + S²) < ρ` ar
 
 Vector width actually used by this instance after hardware detection. It is never `Auto`.
 
-`Truncation` double
+`Precision` [PrecisionMode](../enums.md#precisionmode)
 
-Truncation level applied to this instance.
+Precision preset used by this instance (`Custom` for `CreateBounded`).
+
+`ToleranceArcsec` double
+
+Bounded truncation tolerance in arcseconds (`0` for `Full`).
+
+`MaxMillennia` double
+
+Validity half-width in Julian millennia around J2000 (`PositiveInfinity` for `Full`).
 
 ## Methods <a href="#methods" id="methods"></a>
 
@@ -60,8 +71,9 @@ Truncation level applied to this instance.
 // Default: full series, widest SIMD width.
 Calculator vsop = new Calculator();
 
-// Scalar evaluation, drop terms smaller than 1e-14.
-Calculator scalar = new Calculator(SimdMode.Scalar, truncation: 1e-14);
-Console.WriteLine(scalar.Mode); // Scalar
-```
+// Bounded truncation: <= 1 arcsecond error over +-1000 years.
+Calculator fast = new Calculator(SimdMode.Auto, PrecisionMode.Fast);
 
+// Custom bounded tolerance and horizon: <= 1 arcsecond over +-2000 years.
+Calculator extended = Calculator.CreateBounded(1.0, SimdMode.Auto, maxMillennia: 2.0);
+```

@@ -84,7 +84,7 @@ public enum TimeFrame
 | Name           | Value |
 | -------------- | ----- |
 | DynamicalJ2000 | 0     |
-| ICRSJ2000      | 2     |
+| ICRSJ2000      | 1     |
 
 ***
 
@@ -94,13 +94,31 @@ public enum TimeFrame
 public enum SimdMode
 ```
 
-Selects the vector width used by [Calculator](calculator-class/) and [CalculatorF](calculatorf-class.md).
+Selects the vector width used by [Calculator](calculator-class/).
 
 | Name      | Value | Description                                          |
 | --------- | ----- | ---------------------------------------------------- |
 | Auto      | 0     | Pick the widest hardware accelerated width available |
 | Scalar    | 1     | Scalar evaluation only                               |
-| Vector128 | 2     | 128-bit vectors (2 doubles / 4 floats)               |
-| Vector256 | 3     | 256-bit vectors (4 doubles / 8 floats)               |
-| Vector512 | 4     | 512-bit vectors (8 doubles / 16 floats)              |
+| Vector128 | 2     | 128-bit vectors (2 doubles)                          |
+| Vector256 | 3     | 256-bit vectors (4 doubles)                          |
+| Vector512 | 4     | 512-bit vectors (8 doubles)                          |
+
+***
+
+## PrecisionMode
+
+```csharp
+public enum PrecisionMode
+```
+
+Selects how much of the VSOP2013 series [Calculator](calculator-class/) evaluates.
+
+| Name      | Value | Description                                                                                 |
+| --------- | ----- | ------------------------------------------------------------------------------------------- |
+| Full      | 0     | Full series; reproduces the official VSOP2013.ctl values                                    |
+| High      | 1     | Bounded truncation error at most 0.01 arcseconds (10 mas) over `|t - J2000| <= 1000` years  |
+| Fast      | 2     | Bounded truncation error at most 1 arcsecond over `|t - J2000| <= 1000` years               |
+| UltraFast | 3     | Bounded truncation error at most 10 arcseconds over `|t - J2000| <= 1000` years             |
+| Custom    | 4     | Custom bounded tolerance and validity horizon created via `Calculator.CreateBounded`        |
 

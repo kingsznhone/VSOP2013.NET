@@ -1,8 +1,6 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-using System.Text.Json.Serialization;
-
 namespace VSOP2013
 {
     public enum TimeFrame
@@ -13,144 +11,84 @@ namespace VSOP2013
         TDB = 3
     }
 
-    public class VSOPTime
+    public sealed class VSOPTime
     {
-        [JsonIgnore]
-        public DateTime _dt;
+        // TAI = UTC + 37 s, TT = TAI + 32.184 s, TDB ≈ TT (difference < 2 ms).
+        private const long TaiMinusUtcTicks = 37L * TimeSpan.TicksPerSecond;
+        private const long TtMinusUtcTicks = TaiMinusUtcTicks + 321_840_000L; // 32.184 s
 
-        /// <summary>
-        /// UTC:Coordinated Universal Time
-        /// </summary>
-        public DateTime UTC => _dt;
+        internal static readonly long J2000Ticks = new DateTime(2000, 1, 1, 12, 0, 0, DateTimeKind.Utc).Ticks;
 
-        /// <summary>
-        /// TAI:International Atomic Time
-        /// </summary>
-        public DateTime TAI => ChangeFrame(_dt, TimeFrame.UTC, TimeFrame.TAI);
+        private readonly DateTime _utc;
 
-        /// <summary>
-        /// TT :Terrestrial Time (aka. TDT)
-        /// </summary>
-        public DateTime TT => ChangeFrame(_dt, TimeFrame.UTC, TimeFrame.TT);
+        /// <summary>Coordinated Universal Time.</summary>
+        public DateTime UTC => _utc;
 
-        /// <summary>
-        /// TDB:Barycentric Dynamical Time
-        /// </summary>
-        public DateTime TDB => ChangeFrame(_dt, TimeFrame.UTC, TimeFrame.TDB);
+        /// <summary>International Atomic Time.</summary>
+        public DateTime TAI => _utc.AddTicks(TaiMinusUtcTicks);
 
-        /// <summary>
-        /// Get JD from TDB
-        /// </summary>
-        public double J2000 => VSOPTime.ToJ2000(TDB);
+        /// <summary>Terrestrial Time (TT / TDT).</summary>
+        public DateTime TT => _utc.AddTicks(TtMinusUtcTicks);
 
-        private static List<Func<DateTime, DateTime>>
-            _upGradeFuncs = new List<Func<DateTime, DateTime>>(
-                new Func<DateTime, DateTime>[] { UTCtoTAI, TAItoTT, TTtoTDB });
+        /// <summary>Barycentric Dynamical Time.</summary>
+        public DateTime TDB => _utc.AddTicks(TtMinusUtcTicks);
 
-        private static List<Func<DateTime, DateTime>> _downGradeFuncs = new List<Func<DateTime, DateTime>>(
-                new Func<DateTime, DateTime>[] { TAItoUTC, TTtoTAI, TDBtoTT });
+        /// <summary>Julian Date in TDB.</summary>
+        public double JulianDate => ToJulianDate(TDB);
 
-        public VSOPTime(DateTime dt, TimeFrame sourceframe)
+        /// <summary>Days since J2000.0 (JD 2451545.0) in TDB.</summary>
+        public double J2000 => ToJ2000(TDB);
+
+        public VSOPTime(DateTime dt, TimeFrame sourceFrame)
         {
-            _dt = ChangeFrame(dt, sourceframe, TimeFrame.UTC);
-            this._dt = _dt.ToUniversalTime();
+            DateTime normalized = dt.Kind == DateTimeKind.Local
+                ? dt.ToUniversalTime()
+                : DateTime.SpecifyKind(dt, DateTimeKind.Utc);
+            _utc = ChangeFrame(normalized, sourceFrame, TimeFrame.UTC);
         }
 
         /// <summary>
-        ///
+        /// Converts a <see cref="DateTime"/> between time frames.
         /// </summary>
-        /// <param name="dt">DateTime to convert</param>
-        /// <param name="SourceFrame">Time frame of <paramref name="dt"/></param>
-        /// <param name="TargetFrame">Target time frame</param>
-        /// <returns>DateTime in the target time frame</returns>
-        public static DateTime ChangeFrame(DateTime dt, TimeFrame SourceFrame, TimeFrame TargetFrame)
+        public static DateTime ChangeFrame(DateTime dt, TimeFrame sourceFrame, TimeFrame targetFrame)
         {
-            while (SourceFrame != TargetFrame)
-            {
-                if (TargetFrame > SourceFrame)
-                {
-                    dt = _upGradeFuncs[(int)SourceFrame](dt);
-                    SourceFrame += 1;
-                }
-                else if (TargetFrame < SourceFrame)
-                {
-                    dt = _downGradeFuncs[(int)SourceFrame - 1](dt);
-                    SourceFrame -= 1;
-                }
-            }
-            return dt;
+            long delta = OffsetTicksFromUtc(targetFrame) - OffsetTicksFromUtc(sourceFrame);
+            return delta == 0L ? dt : dt.AddTicks(delta);
         }
 
-        #region UTC To TDB
-
-        private static DateTime UTCtoTAI(DateTime UTC)
+        private static long OffsetTicksFromUtc(TimeFrame frame) => frame switch
         {
-            return UTC.AddSeconds(37);
-        }
-
-        private static DateTime TAItoTT(DateTime TAI)
-        {
-            return TAI.AddSeconds(32.184);
-        }
-
-        private static DateTime TTtoTDB(DateTime TT)
-        {
-            //Error btw TT&TDB is so small that can be ignored.
-            return TT;
-        }
-
-        #endregion UTC To TDB
-
-        #region TDB to UTC
-
-        private static DateTime TDBtoTT(DateTime TDB)
-        {
-            return TDB;
-        }
-
-        private static DateTime TTtoTAI(DateTime TT)
-        {
-            return TT.AddSeconds(-32.184);
-        }
-
-        private static DateTime TAItoUTC(DateTime TAI)
-        {
-            return TAI.AddSeconds(-37);
-        }
-
-        #endregion TDB to UTC
-
-        #region JulianDate Convert
+            TimeFrame.UTC => 0L,
+            TimeFrame.TAI => TaiMinusUtcTicks,
+            TimeFrame.TT or TimeFrame.TDB => TtMinusUtcTicks,
+            _ => throw new ArgumentOutOfRangeException(nameof(frame), frame, null),
+        };
 
         /// <summary>
-        ///
+        /// Converts a TDB <see cref="DateTime"/> to days since J2000.0.
         /// </summary>
-        /// <param name="dt">Barycentric Dynamical Time</param>
-        /// <returns>JulianDate 2000 in double</returns>
         public static double ToJ2000(DateTime dt)
         {
-            //Input TDB
             // OADate is discontinuous before 1899-12-30, so use ticks instead.
-            return (double)(dt.Ticks - _j2000Ticks) / TimeSpan.TicksPerDay;
+            return (double)(dt.Ticks - J2000Ticks) / TimeSpan.TicksPerDay;
         }
-
-        public static double ToJulianDate(DateTime dt)
-        {
-            return ToJ2000(dt) + 2451545.0d;
-        }
-
-        private static readonly long _j2000Ticks = new DateTime(2000, 1, 1, 12, 0, 0).Ticks;
 
         /// <summary>
-        ///
+        /// Converts a TDB <see cref="DateTime"/> to Julian Date.
         /// </summary>
-        /// <param name="J2000"></param>
-        /// <returns>Datetime in TDB Frame</returns>
-        public static DateTime FromJ2000(double J2000)
+        public static double ToJulianDate(DateTime dt) => ToJ2000(dt) + 2451545.0d;
+
+        /// <summary>
+        /// Converts days since J2000.0 (TDB) to a UTC-kind <see cref="DateTime"/> in the TDB frame.
+        /// </summary>
+        public static DateTime FromJ2000(double j2000)
         {
-            return new DateTime(_j2000Ticks + (long)Math.Round(J2000 * TimeSpan.TicksPerDay), DateTimeKind.Utc);
+            return new DateTime(J2000Ticks + (long)Math.Round(j2000 * TimeSpan.TicksPerDay), DateTimeKind.Utc);
         }
 
-        #endregion JulianDate Convert
+        /// <summary>
+        /// Converts a Julian Date (TDB) to a UTC-kind <see cref="DateTime"/> in the TDB frame.
+        /// </summary>
+        public static DateTime FromJulianDate(double julianDate) => FromJ2000(julianDate - 2451545.0d);
     }
 }
