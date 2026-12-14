@@ -1,8 +1,6 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-#nullable enable
-
 using System.Runtime.InteropServices;
 using System.Text.Json.Serialization;
 using MemoryPack;
@@ -35,48 +33,31 @@ namespace VSOP2013
     }
 
     [MemoryPackable]
-    [Serializable]
     public partial class PlanetTable
     {
         public VSOPBody Body;
-        public Dictionary<VSOPVariable, VariableTable> variables;
+        public Dictionary<VSOPVariable, VariableTable> variables = null!;
     }
 
     [MemoryPackable]
-    [Serializable]
     public partial class VariableTable
     {
         public VSOPBody Body;
         public VSOPVariable Variable;
-        public PowerTable[] PowerTables;
+        public PowerTable[] PowerTables = null!;
     }
 
     [MemoryPackable]
-    [Serializable]
     public partial class PowerTable
     {
         public VSOPBody Body;
         public VSOPVariable Variable;
         public int Power;
         public int TermsCount;
-        public Term[] Terms;
-
-        // SoA copies of Terms built at load time for the SIMD path; not serialized.
-        [MemoryPackIgnore]
-        public double[]? SS;
-
-        [MemoryPackIgnore]
-        public double[]? CC;
-
-        [MemoryPackIgnore]
-        public double[]? AA;
-
-        [MemoryPackIgnore]
-        public double[]? BB;
+        public Term[] Terms = null!;
     }
 
     [MemoryPackable]
-    [Serializable]
     [StructLayout(LayoutKind.Explicit)]
     public partial struct Term
     {
@@ -93,7 +74,7 @@ namespace VSOP2013
         public double bb;
     }
 
-    public partial struct Header
+    public struct Header
     {
         public VSOPBody Body;
         public VSOPVariable Variable;

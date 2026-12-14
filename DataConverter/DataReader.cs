@@ -100,7 +100,7 @@ namespace VSOP2013.DataConverter
             }
 
             StreamReader sr = new StreamReader(datafilename);
-            string line;
+            string? line;
             while ((line = sr.ReadLine()) != null)
             {
                 Header H = ReadHeader(line);
@@ -112,7 +112,7 @@ namespace VSOP2013.DataConverter
                 Term[] buffer = new Term[H.TermsCount];
                 for (int i = 0; i < H.TermsCount; i++)
                 {
-                    line = sr.ReadLine();
+                    line = sr.ReadLine() ?? throw new EndOfStreamException($"Unexpected EOF reading {datafilename}.");
                     ReadTerm(line, ref buffer[i]);
                 }
                 Planet.variables[H.Variable].PowerTables[H.Power].Variable = H.Variable;

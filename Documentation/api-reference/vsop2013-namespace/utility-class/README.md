@@ -10,13 +10,12 @@ public static class Utility
 
 ## Methods <a href="#methods" id="methods"></a>
 
-* [MultiplyMatrix(double\[,\] A, double\[,\] B)](multiplymatrix.md)
 * [XYZtoLBR(double\[\] xyz)](xyztolbr.md)
 * [LBRtoXYZ(double\[\] lbr)](lbrtoxyz.md)
 * [ELLtoXYZ(double\[\] ell)](elltoxyz.md)
 * [ELLtoLBR(double\[\] ell)](elltolbr.md)
-* [XYZtoELL(double\[\] xyz)](elltoxyz.md)
+* [XYZtoELL(double\[\] xyz)](xyztoell.md)
 * [LBRtoELL(double\[\] lbr)](lbrtoell.md)
 * [DynamicaltoICRS(double\[\] dynamical)](dynamicaltoicrs.md)
-* [ICRStoDynamical(double\[\] icrs)](dynamicaltoicrs.md)
+* [ICRStoDynamical(double\[\] icrs)](icrstodynamical.md)
 

@@ -1,27 +1,58 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
-using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 
-using MemoryPack;
-
 namespace VSOP2013
 {
     /// <summary>
-    /// Full precision VSOP2013 calculator (double precision, matches the official reference values to 1e-10).
+    /// Double precision VSOP2013 calculator. <see cref="PrecisionMode.Full"/> reproduces the official
+    /// VSOP2013.ctl reference values to 1e-10; bounded precision modes (<see cref="PrecisionMode.High"/>,
+    /// <see cref="PrecisionMode.Fast"/>, <see cref="PrecisionMode.UltraFast"/>, or <see cref="CreateBounded"/>)
+    /// drop periodic terms with a guaranteed per-variable error bound while preserving all secular terms.
     /// </summary>
     /// <remarks>
     /// Instances are read-only after construction and safe to share across threads.
-    /// For fast, low precision visualization use <see cref="CalculatorF"/>.
     /// </remarks>
-    public partial class Calculator
+    public sealed class Calculator
     {
-        private Dictionary<VSOPBody, PlanetTable> _vsop2013DATA;
+        /// <summary>
+        /// One power table stored as SoA arrays, zero padded to the selected vector width.
+        /// </summary>
+        private sealed class PowerSoA(double[] ss, double[] cc, double[] aa, double[] bb)
+        {
+            public readonly double[] SS = ss;
+            public readonly double[] CC = cc;
+            public readonly double[] AA = aa;
+            public readonly double[] BB = bb;
+        }
 
-        private const double A1000 = 365250.0d;
+        /// <summary>
+        /// One elliptic variable: periodic power tables (bb != 0) and the secular polynomial (bb = 0 terms).
+        /// </summary>
+        private sealed class VariableSoA(PowerSoA?[] powers, double[] secular, double[] secularLo)
+        {
+            /// <summary>Periodic terms per power of t; null entries are empty.</summary>
+            public readonly PowerSoA?[] Powers = powers;
+
+            /// <summary>Secular coefficient per power of t (high part).</summary>
+            public readonly double[] Secular = secular;
+
+            /// <summary>Rounding error of <see cref="Secular"/>, so that Secular + SecularLo is the exact sum.</summary>
+            public readonly double[] SecularLo = secularLo;
+        }
+
+        // Below this per-body periodic term count, thread-pool dispatch in GetPlanetPosition costs more than sequential evaluation.
+        private const int ParallelTermThreshold = 4_096;
+
+        // [body] -> [variable] (1-indexed by VSOPVariable). Null for bodies without data (SUN).
+        private readonly VariableSoA[]?[] _tables;
+
+        private readonly bool[] _parallelBodies;
+
+        private readonly int _lanes;
 
         /// <summary>
         /// Vector width actually used by this instance after hardware detection.
@@ -29,37 +60,97 @@ namespace VSOP2013
         public SimdMode Mode { get; }
 
         /// <summary>
-        /// Truncation level rho: terms with sqrt(C^2 + S^2) &lt; rho are dropped at load time.
+        /// Precision preset used by this instance, or <see cref="PrecisionMode.Custom"/> for <see cref="CreateBounded"/>.
         /// </summary>
-        public double Truncation { get; }
-
-        private readonly int _lanes;
+        public PrecisionMode Precision { get; }
 
         /// <summary>
-        /// Creates a full precision calculator with the widest accelerated vector width and no truncation.
+        /// Bounded truncation tolerance in arcseconds (0 for <see cref="PrecisionMode.Full"/>).
         /// </summary>
-        public Calculator() : this(SimdMode.Auto)
+        public double ToleranceArcsec { get; }
+
+        /// <summary>
+        /// Half-width in Julian millennia around J2000 over which the bounded truncation error holds
+        /// (<see cref="double.PositiveInfinity"/> for <see cref="PrecisionMode.Full"/>).
+        /// </summary>
+        public double MaxMillennia { get; }
+
+        /// <summary>
+        /// Number of periodic terms kept across all planets and variables (without SIMD padding), for diagnostics.
+        /// </summary>
+        internal int PeriodicTermCount { get; }
+
+        /// <summary>
+        /// Number of secular terms folded across all planets and variables, for diagnostics.
+        /// </summary>
+        internal int SecularTermCount { get; }
+
+        /// <summary>
+        /// Creates a full precision calculator with the widest accelerated vector width.
+        /// </summary>
+        public Calculator() : this(SimdMode.Auto, PrecisionMode.Full)
         {
         }
 
         /// <summary>
-        /// Creates a calculator using the specified vector width.
+        /// Creates a calculator using the specified vector width and bounded precision preset.
         /// </summary>
         /// <param name="mode">Vector width; <see cref="SimdMode.Auto"/> picks the widest accelerated width.</param>
-        /// <param name="truncation">
-        /// Truncation level rho as defined by VSOP2013: terms with sqrt(C^2 + S^2) &lt; rho are removed
-        /// (au for A, rad for L, unitless for K/H/Q/P). 0 (default) keeps the full series.
+        /// <param name="precision">
+        /// <see cref="PrecisionMode.Full"/> (default) evaluates the full series.
+        /// <see cref="PrecisionMode.High"/> (0.01"), <see cref="PrecisionMode.Fast"/> (1") and
+        /// <see cref="PrecisionMode.UltraFast"/> (10") drop periodic terms while bounding the truncation error
+        /// over |t - J2000| &lt;= 1000 years.
         /// </param>
         /// <exception cref="PlatformNotSupportedException">The requested width is not hardware accelerated.</exception>
-        /// <exception cref="ArgumentOutOfRangeException"><paramref name="truncation"/> is negative or not finite.</exception>
-        public Calculator(SimdMode mode, double truncation = 0d)
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="precision"/> is not a valid preset.</exception>
+        public Calculator(SimdMode mode, PrecisionMode precision = PrecisionMode.Full)
+            : this(
+                mode,
+                precision,
+                toleranceArcsec: VSOPData.ToleranceArcsec(precision),
+                maxMillennia: precision == PrecisionMode.Full ? double.PositiveInfinity : 1d)
         {
-            if (!double.IsFinite(truncation) || truncation < 0d)
+        }
+
+        /// <summary>
+        /// Creates a calculator with a custom bounded truncation tolerance and validity horizon.
+        /// </summary>
+        /// <param name="toleranceArcsec">
+        /// Maximum truncation error in arcseconds (0 keeps the full series). The budget is the tolerance in radians
+        /// for L/K/H/Q/P and the tolerance times the planet's semi-major axis a0 (in au) for A.
+        /// </param>
+        /// <param name="mode">Vector width; <see cref="SimdMode.Auto"/> picks the widest accelerated width.</param>
+        /// <param name="maxMillennia">
+        /// Validity horizon in Julian millennia around J2000 (e.g. 1 for +-1000 years, 2 for +-2000 years, 6 for +-6000 years).
+        /// Each periodic term at power alpha is weighted by maxMillennia^alpha when bounding the dropped sum.
+        /// </param>
+        /// <exception cref="PlatformNotSupportedException">The requested width is not hardware accelerated.</exception>
+        /// <exception cref="ArgumentOutOfRangeException">
+        /// <paramref name="toleranceArcsec"/> is negative or not finite, or <paramref name="maxMillennia"/> is not positive and finite.
+        /// </exception>
+        public static Calculator CreateBounded(double toleranceArcsec, SimdMode mode = SimdMode.Auto, double maxMillennia = 1d)
+        {
+            if (!double.IsFinite(toleranceArcsec) || toleranceArcsec < 0d)
             {
-                throw new ArgumentOutOfRangeException(nameof(truncation), truncation, "Truncation must be a finite, non-negative value.");
+                throw new ArgumentOutOfRangeException(nameof(toleranceArcsec), toleranceArcsec, "Tolerance must be a finite, non-negative value.");
             }
-            Truncation = truncation;
-            Mode = ResolveMode(mode);
+            if (!double.IsFinite(maxMillennia) || maxMillennia <= 0d)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxMillennia), maxMillennia, "MaxMillennia must be a finite, positive value.");
+            }
+
+            return toleranceArcsec == 0d
+                ? new Calculator(mode, PrecisionMode.Full)
+                : new Calculator(mode, PrecisionMode.Custom, toleranceArcsec, maxMillennia);
+        }
+
+        private Calculator(SimdMode mode, PrecisionMode precision, double toleranceArcsec, double maxMillennia)
+        {
+            Mode = VSOPData.ResolveMode(mode);
+            Precision = precision;
+            ToleranceArcsec = toleranceArcsec;
+            MaxMillennia = maxMillennia;
             _lanes = Mode switch
             {
                 SimdMode.Vector512 => Vector512<double>.Count,
@@ -68,127 +159,47 @@ namespace VSOP2013
                 _ => 1,
             };
 
-            //Import Planet Data
-            string dataFilePath = Path.Combine(AppContext.BaseDirectory, "VSOP2013.BR");
-            using (MemoryStream recoveryStream = new MemoryStream())
+            List<PlanetTable> planets = VSOPData.Load();
+            _tables = new VariableSoA[]?[VSOPData.BodyCount];
+            _parallelBodies = new bool[VSOPData.BodyCount];
+
+            int totalPeriodic = 0;
+            int totalSecular = 0;
+
+            Parallel.ForEach(planets, planet =>
             {
-                using (FileStream fs = new FileStream(dataFilePath, FileMode.Open, FileAccess.Read))
-                {
-                    using (BrotliStream bs = new BrotliStream(fs, CompressionMode.Decompress))
-                    {
-                        bs.CopyTo(recoveryStream);
-                    }
-                }
+                int bodyIndex = (int)planet.Body;
+                VariableSoA[] variables = new VariableSoA[VSOPData.VariableCount];
+                int bodyPeriodic = 0;
+                int bodySecular = 0;
 
-                _vsop2013DATA = MemoryPackSerializer.Deserialize<List<PlanetTable>>(recoveryStream.ToArray())
-                    .ToDictionary(p => p.Body);
-            }
-
-            ExtractMeanMotion();
-            BuildSoA();
-        }
-
-        /// <summary>
-        /// Mean motion in longitude taken from the data (first term of L at power 1).
-        /// </summary>
-        private readonly Dictionary<VSOPBody, double> _meanMotion = new();
-
-        // Low part of 2pi so that TauHi + TauLo carries ~107 bits.
-        private const double TauLo = 2.4492935982947064e-16;
-
-        /// <summary>
-        /// Removes the mean-motion term from L so the periodic accumulator stays small,
-        /// and keeps it for an exact-ish linear evaluation reduced modulo 2pi.
-        /// </summary>
-        private void ExtractMeanMotion()
-        {
-            foreach (PlanetTable planet in _vsop2013DATA.Values)
-            {
-                PowerTable[] powers = planet.variables[VSOPVariable.L].PowerTables;
-                if (powers.Length < 2 || powers[1].Terms is not { Length: > 0 } terms)
-                {
-                    continue;
-                }
-
-                ref readonly Term first = ref terms[0];
-                if (first.aa == 0d && first.bb == 0d && first.ss == 0d)
-                {
-                    _meanMotion[planet.Body] = first.cc;
-                    powers[1].Terms = terms[1..];
-                }
-            }
-        }
-
-        /// <summary>
-        /// Computes (freq * tj) mod 2pi without losing the low bits of the product.
-        /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static double LinearModTau(double freq, double tj)
-        {
-            double p = freq * tj;
-            double e = Math.FusedMultiplyAdd(freq, tj, -p);
-            double k = Math.Round(p / Math.Tau);
-            double r = Math.FusedMultiplyAdd(-k, Math.Tau, p);
-            r = Math.FusedMultiplyAdd(-k, TauLo, r);
-            return r + e;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private double NormalizeL(VSOPBody body, double periodic, double tj)
-        {
-            double xl = periodic;
-            if (_meanMotion.TryGetValue(body, out double freq))
-            {
-                xl += LinearModTau(freq, tj);
-            }
-            return (xl % Math.Tau + Math.Tau) % Math.Tau;
-        }
-
-        private static SimdMode ResolveMode(SimdMode mode)
-        {
-            return mode switch
-            {
-                SimdMode.Auto => Vector512.IsHardwareAccelerated ? SimdMode.Vector512
-                    : Vector256.IsHardwareAccelerated ? SimdMode.Vector256
-                    : Vector128.IsHardwareAccelerated ? SimdMode.Vector128
-                    : SimdMode.Scalar,
-                SimdMode.Scalar => SimdMode.Scalar,
-                SimdMode.Vector128 when Vector128.IsHardwareAccelerated => mode,
-                SimdMode.Vector256 when Vector256.IsHardwareAccelerated => mode,
-                SimdMode.Vector512 when Vector512.IsHardwareAccelerated => mode,
-                SimdMode.Vector128 or SimdMode.Vector256 or SimdMode.Vector512 =>
-                    throw new PlatformNotSupportedException($"{mode} is not hardware accelerated on this machine."),
-                _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, null),
-            };
-        }
-
-        /// <summary>
-        /// Split each PowerTable's Term[] into SoA arrays, dropping terms below the truncation level.
-        /// Term[] is released afterwards; every path reads the SoA.
-        /// </summary>
-        private void BuildSoA()
-        {
-            double rho2 = Truncation * Truncation;
-            foreach (PlanetTable planet in _vsop2013DATA.Values)
-            {
                 foreach (VariableTable variable in planet.variables.Values)
                 {
-                    foreach (PowerTable power in variable.PowerTables)
-                    {
-                        if (power.Terms == null)
-                        {
-                            continue;
-                        }
+                    PowerTable[] powers = variable.PowerTables ?? [];
+                    double[] secular = new double[powers.Length];
+                    double[] secularLo = new double[powers.Length];
+                    Term[][] periodic = new Term[powers.Length][];
 
-                        Term[] terms = rho2 > 0d
-                            ? Array.FindAll(power.Terms, t => t.cc * t.cc + t.ss * t.ss >= rho2)
-                            : power.Terms;
-                        power.Terms = null!;
+                    for (int it = 0; it < powers.Length; it++)
+                    {
+                        periodic[it] = VSOPData.SplitSecular(powers[it]?.Terms ?? [], it, secular, secularLo, out int secCount);
+                        bodySecular += secCount;
+                    }
+
+                    Term[][] kept = toleranceArcsec > 0d
+                        ? VSOPData.TruncateBounded(periodic, VSOPData.Budget(planet.Body, variable.Variable, toleranceArcsec), maxMillennia)
+                        : periodic;
+
+                    PowerSoA?[] soa = new PowerSoA?[kept.Length];
+                    for (int it = 0; it < kept.Length; it++)
+                    {
+                        Term[] terms = kept[it];
                         if (terms.Length == 0)
                         {
                             continue;
                         }
 
+                        bodyPeriodic += terms.Length;
                         int len = terms.Length;
                         // Zero padding (ss = cc = 0) contributes exactly 0, so the SIMD loop needs no scalar tail.
                         int padded = (len + _lanes - 1) / _lanes * _lanes;
@@ -204,29 +215,54 @@ namespace VSOP2013
                             aa[i] = term.aa;
                             bb[i] = term.bb;
                         }
-                        power.SS = ss;
-                        power.CC = cc;
-                        power.AA = aa;
-                        power.BB = bb;
+                        soa[it] = new PowerSoA(ss, cc, aa, bb);
                     }
+
+                    variables[(int)variable.Variable] = new VariableSoA(soa, secular, secularLo);
                 }
-            }
+
+                _tables[bodyIndex] = variables;
+                _parallelBodies[bodyIndex] = bodyPeriodic >= ParallelTermThreshold;
+                Interlocked.Add(ref totalPeriodic, bodyPeriodic);
+                Interlocked.Add(ref totalSecular, bodySecular);
+            });
+
+            PeriodicTermCount = totalPeriodic;
+            SecularTermCount = totalSecular;
         }
 
         /// <summary>
-        /// Calculates the six elliptic elements of a body; the elements are evaluated in parallel.
+        /// Calculates the six elliptic elements of a body; heavy series are evaluated in parallel across elements.
         /// </summary>
         /// <param name="body">Planet.</param>
         /// <param name="time">Time of evaluation.</param>
         /// <returns>Elliptic elements in the dynamical frame J2000.</returns>
         public VSOPResult_ELL GetPlanetPosition(VSOPBody body, VSOPTime time)
         {
-            double[] ELL = new double[6];
-            Parallel.ForEach(Enum.GetValues<VSOPVariable>(), variable =>
+            int bodyIndex = (int)body;
+            VariableSoA[]? variables = (uint)bodyIndex < (uint)_tables.Length ? _tables[bodyIndex] : null;
+            if (variables is null)
             {
-                ELL[(int)variable - 1] = GetVariable(body, variable, time);
-            });
-            return new VSOPResult_ELL(body, time, ELL, ReferenceFrame.DynamicalJ2000);
+                throw new ArgumentOutOfRangeException(nameof(body), body, "Planet data is not available for the specified body.");
+            }
+
+            double tj = VSOPData.Millennia(time, out double tjError);
+            double[] ell = new double[6];
+            if (_parallelBodies[bodyIndex])
+            {
+                Parallel.For(0, 6, i =>
+                {
+                    ell[i] = EvaluateVariable(variables[i + 1], isLongitude: i == (int)VSOPVariable.L - 1, tj, tjError);
+                });
+            }
+            else
+            {
+                for (int i = 0; i < 6; i++)
+                {
+                    ell[i] = EvaluateVariable(variables[i + 1], isLongitude: i == (int)VSOPVariable.L - 1, tj, tjError);
+                }
+            }
+            return new VSOPResult_ELL(body, time, ell, ReferenceFrame.DynamicalJ2000);
         }
 
         /// <summary>
@@ -247,15 +283,21 @@ namespace VSOP2013
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public double GetVariable(VSOPBody body, VSOPVariable variable, VSOPTime time)
         {
-            VariableTable table = _vsop2013DATA[body].variables[variable];
-            double jd2000 = time.J2000;
-            return Mode switch
+            int bodyIndex = (int)body;
+            VariableSoA[]? variables = (uint)bodyIndex < (uint)_tables.Length ? _tables[bodyIndex] : null;
+            if (variables is null)
             {
-                SimdMode.Vector512 => CalculateV512(table, jd2000),
-                SimdMode.Vector256 => CalculateV256(table, jd2000),
-                SimdMode.Vector128 => CalculateV128(table, jd2000),
-                _ => CalculateScalar(table, jd2000),
-            };
+                throw new ArgumentOutOfRangeException(nameof(body), body, "Planet data is not available for the specified body.");
+            }
+
+            int varIndex = (int)variable;
+            if ((uint)(varIndex - 1) >= 6u)
+            {
+                throw new ArgumentOutOfRangeException(nameof(variable), variable, null);
+            }
+
+            double tj = VSOPData.Millennia(time, out double tjError);
+            return EvaluateVariable(variables[varIndex], isLongitude: variable == VSOPVariable.L, tj, tjError);
         }
 
         /// <summary>
@@ -266,76 +308,69 @@ namespace VSOP2013
             return new ValueTask<double>(Task.Run(() => GetVariable(body, variable, time)));
         }
 
-        /// <summary>
-        /// </summary>
-        /// <param name="Table"></param>
-        /// <param name="JD2000"></param>
-        /// <returns>Elliptic Elements</returns>
-        [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
-        private double CalculateScalar(VariableTable Table, double JD2000)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private double EvaluateVariable(VariableSoA variable, bool isLongitude, double tj, double tjError)
         {
-            //Thousand of Julian Years
-            double tj = JD2000 / A1000;
-
-            //Iteration on Time
-            Span<double> t = stackalloc double[21];
-            t[0] = 1.0d;
-            t[1] = tj;
-            for (int i = 2; i < 21; i++)
+            double periodic = Mode switch
             {
-                t[i] = t[1] * t[i - 1];
-            }
+                SimdMode.Vector512 => CalculateV512(variable.Powers, tj),
+                SimdMode.Vector256 => CalculateV256(variable.Powers, tj),
+                SimdMode.Vector128 => CalculateV128(variable.Powers, tj),
+                _ => CalculateScalar(variable.Powers, tj),
+            };
 
+            double result = periodic + VSOPData.Secular(variable.Secular, variable.SecularLo, tj, tjError, reduce: isLongitude);
+            return isLongitude ? VSOPData.NormalizeAngle(result) : result;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private static double CalculateScalar(PowerSoA?[] powers, double tj)
+        {
+            double tPow = 1d;
             double result = 0d;
-            for (int it = 0; it < Table.PowerTables.Length; it++)
+            for (int it = 0; it < powers.Length; it++, tPow *= tj)
             {
-                PowerTable power = Table.PowerTables[it];
-                if (power.AA == null)
+                PowerSoA? power = powers[it];
+                if (power is null)
                 {
                     continue;
                 }
 
-                double[] ss = power.SS!;
-                double[] cc = power.CC!;
+                double[] ss = power.SS;
+                double[] cc = power.CC;
                 double[] aa = power.AA;
-                double[] bb = power.BB!;
+                double[] bb = power.BB;
+                double sum = 0d;
                 for (int n = 0; n < aa.Length; n++)
                 {
                     double u = Math.FusedMultiplyAdd(bb[n], tj, aa[n]);
-                    double su = Math.Sin(u);
-                    double cu = Math.Cos(u);
-                    double term = Math.FusedMultiplyAdd(ss[n], su, cc[n] * cu);
-                    result = Math.FusedMultiplyAdd(t[it], term, result);
+                    (double su, double cu) = Math.SinCos(u);
+                    sum += Math.FusedMultiplyAdd(ss[n], su, cc[n] * cu);
                 }
-            }
-            if (Table.Variable == VSOPVariable.L)
-            {
-                result = NormalizeL(Table.Body, result, tj);
+                result = Math.FusedMultiplyAdd(tPow, sum, result);
             }
             return result;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        private double CalculateV512(VariableTable Table, double JD2000)
+        private static double CalculateV512(PowerSoA?[] powers, double tj)
         {
-            double tj = JD2000 / A1000;
             Vector512<double> vtj = Vector512.Create(tj);
-            PowerTable[] powerTables = Table.PowerTables;
             double tPow = 1d;
             double result = 0d;
-            for (int it = 0; it < powerTables.Length; it++, tPow *= tj)
+            for (int it = 0; it < powers.Length; it++, tPow *= tj)
             {
-                PowerTable power = powerTables[it];
-                if (power.AA == null)
+                PowerSoA? power = powers[it];
+                if (power is null)
                 {
                     continue;
                 }
 
                 int len = power.AA.Length;
-                ref double ss = ref MemoryMarshal.GetArrayDataReference(power.SS!);
-                ref double cc = ref MemoryMarshal.GetArrayDataReference(power.CC!);
+                ref double ss = ref MemoryMarshal.GetArrayDataReference(power.SS);
+                ref double cc = ref MemoryMarshal.GetArrayDataReference(power.CC);
                 ref double aa = ref MemoryMarshal.GetArrayDataReference(power.AA);
-                ref double bb = ref MemoryMarshal.GetArrayDataReference(power.BB!);
+                ref double bb = ref MemoryMarshal.GetArrayDataReference(power.BB);
                 Vector512<double> acc = Vector512<double>.Zero;
                 for (int n = 0; n < len; n += Vector512<double>.Count)
                 {
@@ -345,34 +380,28 @@ namespace VSOP2013
                 }
                 result = Math.FusedMultiplyAdd(tPow, Vector512.Sum(acc), result);
             }
-            if (Table.Variable == VSOPVariable.L)
-            {
-                result = NormalizeL(Table.Body, result, tj);
-            }
             return result;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        private double CalculateV256(VariableTable Table, double JD2000)
+        private static double CalculateV256(PowerSoA?[] powers, double tj)
         {
-            double tj = JD2000 / A1000;
             Vector256<double> vtj = Vector256.Create(tj);
-            PowerTable[] powerTables = Table.PowerTables;
             double tPow = 1d;
             double result = 0d;
-            for (int it = 0; it < powerTables.Length; it++, tPow *= tj)
+            for (int it = 0; it < powers.Length; it++, tPow *= tj)
             {
-                PowerTable power = powerTables[it];
-                if (power.AA == null)
+                PowerSoA? power = powers[it];
+                if (power is null)
                 {
                     continue;
                 }
 
                 int len = power.AA.Length;
-                ref double ss = ref MemoryMarshal.GetArrayDataReference(power.SS!);
-                ref double cc = ref MemoryMarshal.GetArrayDataReference(power.CC!);
+                ref double ss = ref MemoryMarshal.GetArrayDataReference(power.SS);
+                ref double cc = ref MemoryMarshal.GetArrayDataReference(power.CC);
                 ref double aa = ref MemoryMarshal.GetArrayDataReference(power.AA);
-                ref double bb = ref MemoryMarshal.GetArrayDataReference(power.BB!);
+                ref double bb = ref MemoryMarshal.GetArrayDataReference(power.BB);
                 Vector256<double> acc = Vector256<double>.Zero;
                 for (int n = 0; n < len; n += Vector256<double>.Count)
                 {
@@ -382,34 +411,28 @@ namespace VSOP2013
                 }
                 result = Math.FusedMultiplyAdd(tPow, Vector256.Sum(acc), result);
             }
-            if (Table.Variable == VSOPVariable.L)
-            {
-                result = NormalizeL(Table.Body, result, tj);
-            }
             return result;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        private double CalculateV128(VariableTable Table, double JD2000)
+        private static double CalculateV128(PowerSoA?[] powers, double tj)
         {
-            double tj = JD2000 / A1000;
             Vector128<double> vtj = Vector128.Create(tj);
-            PowerTable[] powerTables = Table.PowerTables;
             double tPow = 1d;
             double result = 0d;
-            for (int it = 0; it < powerTables.Length; it++, tPow *= tj)
+            for (int it = 0; it < powers.Length; it++, tPow *= tj)
             {
-                PowerTable power = powerTables[it];
-                if (power.AA == null)
+                PowerSoA? power = powers[it];
+                if (power is null)
                 {
                     continue;
                 }
 
                 int len = power.AA.Length;
-                ref double ss = ref MemoryMarshal.GetArrayDataReference(power.SS!);
-                ref double cc = ref MemoryMarshal.GetArrayDataReference(power.CC!);
+                ref double ss = ref MemoryMarshal.GetArrayDataReference(power.SS);
+                ref double cc = ref MemoryMarshal.GetArrayDataReference(power.CC);
                 ref double aa = ref MemoryMarshal.GetArrayDataReference(power.AA);
-                ref double bb = ref MemoryMarshal.GetArrayDataReference(power.BB!);
+                ref double bb = ref MemoryMarshal.GetArrayDataReference(power.BB);
                 Vector128<double> acc = Vector128<double>.Zero;
                 for (int n = 0; n < len; n += Vector128<double>.Count)
                 {
@@ -418,10 +441,6 @@ namespace VSOP2013
                     acc += Vector128.FusedMultiplyAdd(Vector128.LoadUnsafe(ref ss, (nuint)n), su, Vector128.LoadUnsafe(ref cc, (nuint)n) * cu);
                 }
                 result = Math.FusedMultiplyAdd(tPow, Vector128.Sum(acc), result);
-            }
-            if (Table.Variable == VSOPVariable.L)
-            {
-                result = NormalizeL(Table.Body, result, tj);
             }
             return result;
         }

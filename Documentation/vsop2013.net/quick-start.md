@@ -41,26 +41,22 @@ Console.WriteLine(String.Format("{0,-33}{1,30}", "p = sin(i/2)*sin(omega) (rad)"
 Console.WriteLine("===============================================================");
 ```
 
-#### Choose SIMD mode and truncation
+#### Choose SIMD mode and precision
 
-`Calculator` uses the widest hardware accelerated vector width by default. You can pick one explicitly, and drop small terms to trade precision for speed:
+`Calculator` uses the widest hardware accelerated vector width and full precision by default. You can pick a bounded [PrecisionMode](../api-reference/vsop2013-namespace/enums.md#precisionmode) or custom horizon to trade precision for speed while keeping a guaranteed error bound in double precision:
 
 ```csharp
 // Full series, widest SIMD width (default).
 Calculator full = new Calculator();
 Console.WriteLine(full.Mode); // e.g. Vector512 / Vector256 / Scalar
 
-// Scalar evaluation, terms smaller than 1e-14 are dropped.
-Calculator scalar = new Calculator(SimdMode.Scalar, truncation: 1e-14);
-```
+// Bounded <= 0.01" (10 mas), <= 1", or <= 10" over +-1000 years around J2000.
+Calculator high = new Calculator(SimdMode.Auto, PrecisionMode.High);
+Calculator fast = new Calculator(SimdMode.Auto, PrecisionMode.Fast);
+Calculator ultraFast = new Calculator(SimdMode.Auto, PrecisionMode.UltraFast);
 
-#### Fast, low precision calculation
-
-For visualization or animation, use [CalculatorF](../api-reference/vsop2013-namespace/calculatorf-class.md). It runs in single precision and is much faster, but is not suitable for precise astronomy.
-
-```csharp
-CalculatorF fast = new CalculatorF();
-VSOPResult_ELL ell = fast.GetPlanetPosition(VSOPBody.MARS, vTime);
+// Custom bounded tolerance and time horizon (e.g. <= 1" over +-2000 years).
+Calculator custom = Calculator.CreateBounded(1.0, SimdMode.Auto, maxMillennia: 2.0);
 ```
 
 > **Note:** Create a calculator once and reuse it. Construction loads the data file, and instances are thread safe after that.

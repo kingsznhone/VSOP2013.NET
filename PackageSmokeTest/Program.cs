@@ -16,9 +16,9 @@ int failures = 0;
 failures += Check("ELL", ell, expectedEll, Tolerance);
 failures += Check("XYZ", xyz, expectedXyz, Tolerance);
 
-CalculatorF fast = new();
+Calculator fast = new(SimdMode.Auto, PrecisionMode.Fast);
 double[] fastEll = fast.GetPlanetPosition(VSOPBody.MERCURY, time).Variables.ToArray();
-failures += Check("ELL (CalculatorF)", fastEll, expectedEll, 1e-2);
+failures += Check("ELL (Fast <= 1\")", fastEll, expectedEll, 1e-5);
 
 Console.WriteLine(failures == 0 ? "Smoke test passed." : "Smoke test FAILED.");
 return failures == 0 ? 0 : 1;

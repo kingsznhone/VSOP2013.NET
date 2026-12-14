@@ -10,18 +10,20 @@ using VSOP2013;
 namespace Demo
 {
     /// <summary>
-    /// GetPlanetPosition(EMB) for {Scalar, Vector256} x {Calculator (double), CalculatorF (float)}.
-    /// Ratios are computed against the double calculator within the same SIMD mode.
+    /// GetPlanetPosition(EMB) for {Scalar, Vector256} x {Full, High, Fast, UltraFast}.
+    /// Ratios are computed against Full within the same SIMD mode.
     /// </summary>
     [SimpleJob(RuntimeMoniker.Net10_0)]
     [MemoryDiagnoser]
     [GroupBenchmarksBy(BenchmarkLogicalGroupRule.ByParams)]
     public class PerfTest
     {
-        private Calculator _double = null!;
-        private CalculatorF _float = null!;
+        private Calculator _full = null!;
+        private Calculator _high = null!;
+        private Calculator _fast = null!;
+        private Calculator _ultraFast = null!;
 
-        private VSOPTime _vTime;
+        private VSOPTime _vTime = null!;
 
         [Params(SimdMode.Scalar, SimdMode.Vector256)]
         public SimdMode Mode { get; set; }
@@ -29,22 +31,35 @@ namespace Demo
         [GlobalSetup]
         public void init()
         {
-            // Double: full series. Float: default truncation (1e-8), the intended configuration.
-            _double = new Calculator(Mode);
-            _float = new CalculatorF(Mode);
+            _full = new Calculator(Mode, PrecisionMode.Full);
+            _high = new Calculator(Mode, PrecisionMode.High);
+            _fast = new Calculator(Mode, PrecisionMode.Fast);
+            _ultraFast = new Calculator(Mode, PrecisionMode.UltraFast);
             _vTime = new VSOPTime(DateTime.UtcNow.AddSeconds(-69.184), TimeFrame.UTC);
         }
 
         [Benchmark(Baseline = true)]
-        public VSOPResult Double()
+        public VSOPResult Full()
         {
-            return _double.GetPlanetPosition(VSOPBody.EMB, _vTime);
+            return _full.GetPlanetPosition(VSOPBody.EMB, _vTime);
         }
 
         [Benchmark]
-        public VSOPResult Float()
+        public VSOPResult High()
         {
-            return _float.GetPlanetPosition(VSOPBody.EMB, _vTime);
+            return _high.GetPlanetPosition(VSOPBody.EMB, _vTime);
+        }
+
+        [Benchmark]
+        public VSOPResult Fast()
+        {
+            return _fast.GetPlanetPosition(VSOPBody.EMB, _vTime);
+        }
+
+        [Benchmark]
+        public VSOPResult UltraFast()
+        {
+            return _ultraFast.GetPlanetPosition(VSOPBody.EMB, _vTime);
         }
     }
 }

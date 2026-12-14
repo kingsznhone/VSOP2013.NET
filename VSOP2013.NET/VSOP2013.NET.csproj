@@ -4,7 +4,7 @@
     <TargetFrameworks>net10.0</TargetFrameworks>
     <PlatformTarget>AnyCPU</PlatformTarget>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>3.0.0</Version>
+    <Version>4.0.0</Version>
     <Title>VSOP2013.NET</Title>
     <Authors>KingsZNHONE</Authors>
     <Nullable>enable</Nullable>
@@ -46,6 +46,10 @@ VSOP2013, computed the positions of the planets directly at any moment, as well 
       <PackageCopyToOutput>true</PackageCopyToOutput>
       <PackageFlatten>true</PackageFlatten>
     </Content>
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="VSOP2013.NET.Tests" />
   </ItemGroup>
 
   <ItemGroup>

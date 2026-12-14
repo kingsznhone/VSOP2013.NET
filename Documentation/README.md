@@ -26,14 +26,9 @@ I promise it will be much faster than origin algorithm.
 
 This is the best VSOP2013 library ever.
 
-## Performance
+## Performance & Precision Modes
 
-`GetPlanetPosition(EMB)` on an i9-12950HX, .NET 10:
-
-| Calculator | Scalar | Vector256 |
-| ---------- | -----: | --------: |
-| Calculator (double, full series) | 1,241 μs | 243 μs |
-| CalculatorF (float, truncated) | 12.6 μs | 2.4 μs |
+`Calculator` evaluates in double precision with SIMD (`Vector128/256/512`) and supports bounded precision presets (`High` ≤ 0.01″, `Fast` ≤ 1″, `UltraFast` ≤ 10″) over `|t - J2000| <= 1000` years, as well as custom tolerances and time horizons via `Calculator.CreateBounded(...)`.
 
 See [Performance](vsop2013.net/performance.md) for details.
 
@@ -42,12 +37,12 @@ See [Performance](vsop2013.net/performance.md) for details.
 1. Use VSOPResult class to manage calculate results.
 2. Use VSOPTime class to manage time.\
    Easy to convert time by calling `VSOPTime.UTC`, `VSOPTime.TAI`, `VSOPTime.TDB`
-3. Very high performance per solution. SIMD (`Vector128/256/512`) evaluation with automatic width detection, plus multi-thread across variables.
+3. Very high performance per solution. SIMD (`Vector128/256/512`) evaluation with automatic width detection, plus adaptive multi-threading across variables.
 4. Useful Utility class. Convert Elliptic coordinates to cartesian and spherical
 5. Async Api included.
 6. precalculation on **φ** in data loading, which gives 20%+ speed up of calculation.
-7. Optional term truncation (`Calculator(mode, truncation)`) to trade precision for speed.
-8. `CalculatorF`: single precision calculator for visualization, 100 to 500 times faster.
+7. Bounded precision modes (`PrecisionMode.High / Fast / UltraFast`, `Calculator.CreateBounded(...)`) with guaranteed per-variable error bounds.
+8. Secular polynomial terms are split out and always preserved, with extended-precision modulo 2π reduction of mean motion.
 9. Validated against the official `VSOP2013.ctl` reference values (max error 1e-10).
 10. Use [MemoryPack](https://github.com/Cysharp/MemoryPack) for binary serialize.\
    Initialization time becomes less than 10% of previous version.
